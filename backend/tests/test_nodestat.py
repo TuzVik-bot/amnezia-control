@@ -1,8 +1,10 @@
 import pytest
+from sqlalchemy import event, select
+from sqlalchemy.exc import IntegrityError
 
 from app import alerts, collector, config, settings_store
 from app.db import Base, create_engine_and_factory
-from app.models import NodeMetric
+from app.models import NodeMetric, NodeResourceSample
 from app.nodestat import NodeResources, _parse
 
 
@@ -54,6 +56,44 @@ def _sample(sid, disk_used, disk_total=100):
             disk_total=disk_total, disk_used=disk_used, uptime_seconds=10,
         ),
     }
+
+
+@pytest.mark.parametrize(("size", "batches"), [(16, [16]), (1001, [500, 500, 1])])
+async def test_store_metrics_reads_existing_and_new_nodes_in_batches(factory, size, batches):
+    settings = config.get_settings()
+    await collector._store_node_metrics(factory, settings, [_sample(i, 20) for i in range(1, 9)], {})
+    node_ids = range(1, size + 1)
+    samples = [_sample(i, 40) for i in node_ids] + [{"server_id": size + 1, "resources": None}]
+    engine = factory.kw["bind"].sync_engine
+    reads = []
+
+    def capture(_conn, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith("SELECT") and "node_metrics" in statement:
+            reads.append(len(parameters))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        await collector._store_node_metrics(factory, settings, iter(samples), {})
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert reads == batches
+    async with factory() as s:
+        rows = await s.scalars(select(NodeMetric))
+        assert {r.server_id: r.disk_used for r in rows} == {i: 40 for i in node_ids}
+        history = await s.scalars(select(NodeResourceSample.server_id).order_by(NodeResourceSample.server_id))
+        assert list(history) == sorted([*range(1, 9), *node_ids])
+
+
+async def test_duplicate_node_sample_rolls_back_metrics_and_history(factory):
+    settings = config.get_settings()
+    await collector._store_node_metrics(factory, settings, [_sample(1, 20)], {})
+    with pytest.raises(IntegrityError):
+        await collector._store_node_metrics(factory, settings, [_sample(1, 40), _sample(2, 60), _sample(2, 70)], {})
+    async with factory() as s:
+        assert (await s.get(NodeMetric, 1)).disk_used == 20
+        assert await s.get(NodeMetric, 2) is None
+        assert list(await s.scalars(select(NodeResourceSample.server_id))) == [1]
 
 
 async def test_store_metrics_and_disk_alert(factory, monkeypatch):
@@ -147,9 +187,6 @@ async def test_store_keeps_cpu_counters(factory, monkeypatch):
     await collector._store_node_metrics(factory, settings, [s2], {1: "n1"})
     async with factory() as s:
         assert (await s.get(NodeMetric, 1)).cpu_pct == 25.0
-        from sqlalchemy import select
-        from app.models import NodeResourceSample
-
         history = list(await s.scalars(select(NodeResourceSample).order_by(NodeResourceSample.ts)))
         assert [(p.cpu_pct, p.mem_pct, p.load1) for p in history] == [
             (None, 100.0, 1.7), (25.0, 100.0, 1.7),
