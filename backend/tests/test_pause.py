@@ -101,3 +101,85 @@ async def test_paused_view_prefers_counters_from_pause(session):
     got = await pausestore.paused_view(session, 1, "awg", paused, ["K=", "OLD="])
     assert got["K="] == {"rx": 700, "tx": 800, "seen": 1793350669}
     assert got["OLD="] == {"rx": 5, "tx": 6, "seen": None}
+
+
+@pytest.fixture
+async def history_reads(session):
+    from sqlalchemy import event
+
+    reads = []
+    engine = session.bind.sync_engine
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith(("SELECT", "WITH")):
+            reads.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        yield reads
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+
+async def test_paused_view_complete_snapshots_need_no_history(session, history_reads):
+    paused = {f"peer-{i}": {"data": {"rx": i, "tx": 0, "handshake": 123 + i}}
+              for i in range(50)}
+    got = await pausestore.paused_view(session, 1, "awg", paused, list(paused))
+    assert got == {f"peer-{i}": {"rx": i, "tx": 0, "seen": 123 + i} for i in range(50)}
+    assert len(history_reads) == 0
+
+
+async def test_last_traffic_batches_indexed_lookups(session, history_reads):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import ClientTrafficSample
+
+    t0 = datetime(2026, 10, 30, 12, 0, tzinfo=timezone.utc)
+    ids = [f"user {i}" for i in range(40)] + [" user 0 ", "O'Reilly"]
+    for i, cid in enumerate(ids):
+        for minute, rx in [(0, 900), (1, 0), (1, 0), (3, 0)]:
+            session.add(ClientTrafficSample(server_id=1, protocol="awg", client_id=cid,
+                                            rx=rx, tx=i, ts=t0 + timedelta(minutes=minute)))
+        for sid, proto in [(2, "awg"), (1, "awg3")]:
+            session.add(ClientTrafficSample(server_id=sid, protocol=proto, client_id=cid,
+                                            rx=1000, tx=2000, ts=t0 + timedelta(minutes=5)))
+    await session.commit()
+    got = await pausestore.last_traffic(session, 1, "awg", [*ids, ids[0], "missing"])
+    assert got == {cid: {"rx": 0, "tx": i, "seen": int(t0.timestamp()) + 60}
+                   for i, cid in enumerate(ids)}
+    assert len(history_reads) == 1
+
+
+async def test_paused_view_missing_handshake_uses_strictly_later_sample(session):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import ClientTrafficSample
+
+    t0 = datetime(2026, 10, 30, 12, 0, tzinfo=timezone.utc)
+    for cid in ("zero", "no-rx", "same-time"):
+        for minute, tx in [(0, 10), (1, 20), (1 if cid == "same-time" else 2, 30)]:
+            session.add(ClientTrafficSample(server_id=1, protocol="awg", client_id=cid,
+                                            rx=1, tx=tx, ts=t0 + timedelta(minutes=minute)))
+    await session.commit()
+    paused = {"zero": {"data": {"rx": 0, "handshake": 0}},
+              "no-rx": {"data": {"handshake": 999}}, "same-time": {}, "absent": {}}
+    got = await pausestore.paused_view(session, 1, "awg", paused, paused.keys())
+    assert got["zero"] == {"rx": 0, "tx": 0, "seen": int(t0.timestamp()) + 120}
+    assert got["no-rx"] == {"rx": 1, "tx": 30, "seen": int(t0.timestamp()) + 120}
+    # При разных счётчиках на одной последней метке нет строго более позднего снимка.
+    assert got["same-time"]["seen"] is None
+    assert got["same-time"]["tx"] in (20, 30)
+    assert "absent" not in got
+
+
+async def test_last_traffic_large_batch_keeps_every_matching_client(session, history_reads):
+    from app.models import ClientTrafficSample
+
+    ids = [f"peer-{i}" for i in range(501)]
+    present = [ids[0], ids[249], ids[250], ids[-1]]
+    for cid in present:
+        session.add(ClientTrafficSample(server_id=1, protocol="xray", client_id=cid, rx=8, tx=9))
+    await session.commit()
+    got = await pausestore.last_traffic(session, 1, "xray", ids)
+    assert got == {cid: {"rx": 8, "tx": 9, "seen": None} for cid in present}
+    assert len(history_reads) <= 3

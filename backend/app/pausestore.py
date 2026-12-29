@@ -2,9 +2,11 @@
 
 import json
 from datetime import timezone
+from itertools import batched
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, literal, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app import bulk_issue_state
 from app.models import ClientTrafficSample, PausedClient
@@ -36,9 +38,10 @@ async def paused_view(
     """Трафик и последнее подключение клиентов на паузе: {client_id: {"rx", "tx",
     "seen"}}. Счетчики, снятые в момент паузы (AWG их запоминает), точнее всего;
     без них - история сборщика (last_traffic)."""
-    out = await last_traffic(session, server_id, protocol, client_ids)
-    for cid in client_ids:
-        data = (paused.get(cid) or {}).get("data") or {}
+    snapshots = {cid: (paused.get(cid) or {}).get("data") or {} for cid in client_ids}
+    missing = [cid for cid, data in snapshots.items() if "rx" not in data or not data.get("handshake")]
+    out = await last_traffic(session, server_id, protocol, missing)
+    for cid, data in snapshots.items():
         if "rx" in data:
             out[cid] = {"rx": data.get("rx") or 0, "tx": data.get("tx") or 0,
                         "seen": data.get("handshake") or out.get(cid, {}).get("seen")}
@@ -53,32 +56,42 @@ async def last_traffic(
     отдает нули и "не подключался", а последний снимок сборщика - это счетчики
     на момент паузы. seen (unix-время) - снимок, где трафик последний раз вырос;
     None, если за хранимую историю он не менялся."""
+    if not client_ids:
+        return {}
+    sample = ClientTrafficSample
+    last = aliased(sample)
+
+    def lookup(column, cid):
+        return select(column).where(
+            sample.server_id == server_id, sample.protocol == protocol, sample.client_id == cid,
+        ).limit(1)
+
+    # Те же три поиска по ix_cts_lookup, но одним запросом на пачку. Сначала
+    # находим предыдущие отличающиеся счётчики, затем первый снимок строго позже.
+    before = (
+        lookup(sample.ts, last.client_id)
+        .where((sample.rx != last.rx) | (sample.tx != last.tx))
+        .order_by(sample.ts.desc()).correlate(last).scalar_subquery()
+    )
+    seen = (
+        lookup(sample.ts, last.client_id).where(sample.ts > before)
+        .order_by(sample.ts).correlate(last).scalar_subquery()
+    )
     out: dict[str, dict] = {}
-    for cid in client_ids:
-        base = select(ClientTrafficSample).where(
-            ClientTrafficSample.server_id == server_id,
-            ClientTrafficSample.protocol == protocol,
-            ClientTrafficSample.client_id == cid,
+    # Не выбираем всю историю клиента. Размер пачки ниже лимита UNION ALL в SQLite.
+    for batch in batched(dict.fromkeys(client_ids), 250):
+        requested = union_all(*(select(literal(cid).label("cid")) for cid in batch)).subquery()
+        last_id = (
+            lookup(sample.id, requested.c.cid).order_by(sample.ts.desc())
+            .correlate(requested).scalar_subquery()
         )
-        last = await session.scalar(base.order_by(ClientTrafficSample.ts.desc()).limit(1))
-        if last is None:
-            continue
-        # последний снимок с другими счетчиками; первый после него - рост трафика
-        before = await session.scalar(
-            base.where(
-                (ClientTrafficSample.rx != last.rx) | (ClientTrafficSample.tx != last.tx)
-            ).order_by(ClientTrafficSample.ts.desc()).limit(1)
+        query = select(last.client_id, last.rx, last.tx, seen).select_from(
+            requested.join(last, last.id == last_id)
         )
-        seen = None
-        if before is not None:
-            grew = await session.scalar(
-                base.where(ClientTrafficSample.ts > before.ts)
-                .order_by(ClientTrafficSample.ts).limit(1)
-            )
-            if grew is not None:
-                ts = grew.ts if grew.ts.tzinfo else grew.ts.replace(tzinfo=timezone.utc)
-                seen = int(ts.timestamp())
-        out[cid] = {"rx": last.rx, "tx": last.tx, "seen": seen}
+        for cid, rx, tx, ts in await session.execute(query):
+            if ts is not None and ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            out[cid] = {"rx": rx, "tx": tx, "seen": int(ts.timestamp()) if ts is not None else None}
     return out
 
 
