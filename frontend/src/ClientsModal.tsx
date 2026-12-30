@@ -142,7 +142,12 @@ export function ClientsModal({
   const [editKey, setEditKey] = useState<string | null>(null)
   const editKeyRef = useRef(editKey)
   editKeyRef.current = editKey
-  const [draft, setDraft] = useState('')
+  // Ввод не должен перерисовывать всю таблицу. При перезагрузке списка поле
+  // монтируется заново, поэтому сохраняем черновик и за пределами самого input.
+  const noteDraft = useRef('')
+  const restoreNoteDraft = useCallback((input: HTMLInputElement | null) => {
+    if (input) input.value = noteDraft.current
+  }, [])
   const escaping = useRef(false)
   // номер последней загрузки: поздний ответ прошлой вкладки (2.0/3.1/Legacy) не
   // должен перетирать текущую, иначе "Отозвать" ушел бы не в тот протокол
@@ -318,7 +323,7 @@ export function ClientsModal({
 
   function startEdit(client: AwgClient) {
     escaping.current = false
-    setDraft(client.note || '')
+    noteDraft.current = client.note || ''
     setEditKey(client.public_key)
   }
 
@@ -332,7 +337,7 @@ export function ClientsModal({
       escaping.current = false
       return
     }
-    const value = draft.trim()
+    const value = noteDraft.current.trim()
     setEditKey(null)
     if (value === (client.note || '')) return
     try {
@@ -344,7 +349,7 @@ export function ClientsModal({
       handleError(err)
       // возвращаем редактор с введенным текстом, если не открыт другой
       if (editKeyRef.current === null) {
-        setDraft(value)
+        noteDraft.current = value
         setEditKey(client.public_key)
       }
       return
@@ -965,9 +970,9 @@ export function ClientsModal({
                               <input
                                 className="note-input"
                                 autoFocus
-                                value={draft}
+                                ref={restoreNoteDraft}
                                 placeholder={t('заметка…')}
-                                onChange={(e) => setDraft(e.target.value)}
+                                onChange={(e) => { noteDraft.current = e.target.value }}
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') commitNote(c)
                                   if (e.key === 'Escape') {
