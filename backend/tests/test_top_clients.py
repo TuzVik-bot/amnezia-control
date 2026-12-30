@@ -51,6 +51,69 @@ async def test_top_clients_empty(factory):
     assert rows == []
 
 
+async def test_top_clients_fetches_only_ranked_keys(factory):
+    from sqlalchemy import event
+
+    from app.models import AwgNote, ClientName, NativeVpnConfig, OvpnConfig
+
+    now = datetime.now(timezone.utc)
+    async with factory() as s:
+        for sid, cid, rx in [(1, "A", 30), (2, "B", 20), (3, "C", 10)]:
+            s.add(Server(id=sid, name=f"srv-{sid}", host=f"h-{sid}"))
+            s.add(ClientTrafficSample(server_id=sid, protocol="awg", client_id=cid, rx=rx, ts=now))
+            s.add(AwgConfig(server_id=sid, public_key=cid, name=f"name-{cid}", config=""))
+        # Both IDs and both servers are ranked, but these combinations are not.
+        for sid, cid in [(1, "B"), (2, "A")]:
+            s.add(AwgConfig(server_id=sid, public_key=cid, name="other", config=""))
+            s.add(AwgNote(server_id=sid, public_key=cid, note="other"))
+            s.add(ClientName(server_id=sid, protocol="awg", client_id=cid, name="other"))
+        s.add(ClientName(server_id=1, protocol="xray", client_id="A", name="other"))
+        s.add(OvpnConfig(server_id=1, client_id="A", name="other", config_amnezia=""))
+        s.add(NativeVpnConfig(server_id=1, protocol="wireguard", client_id="A", name="other", config=""))
+        await s.commit()
+
+    fetched = []
+    async with factory() as s:
+        @event.listens_for(s.sync_session, "do_orm_execute")
+        def count_metadata(state):
+            entity = state.statement.column_descriptions[0]["entity"]
+            if entity is not ClientTrafficSample:
+                # SQLite reports -1 for SELECT rowcount. Replay the actual rows.
+                result = state.invoke_statement().freeze()
+                fetched.extend([entity] * len(result.data))
+                return result()
+
+        rows = await stats.top_clients(None, s, limit=2)
+
+    assert [(r.server_name, r.name) for r in rows] == [("srv-1", "name-A"), ("srv-2", "name-B")]
+    assert fetched.count(Server) == fetched.count(AwgConfig) == 2
+    assert len(fetched) == 4
+
+
+async def test_top_clients_name_fallback_is_protocol_scoped(factory):
+    from app.models import AwgNote, ClientName, NativeVpnConfig, OvpnConfig
+
+    now = datetime.now(timezone.utc)
+    async with factory() as s:
+        s.add(Server(id=1, name="srv", host="h"))
+        for proto in ("awg", "openvpn", "wireguard", "openvpn-native", "xray"):
+            s.add(ClientTrafficSample(server_id=1, protocol=proto, client_id="shared", rx=1, ts=now))
+        s.add(AwgNote(server_id=1, protocol="awg", public_key="shared", note="panel note"))
+        s.add(AwgNote(server_id=1, protocol="xray", public_key="shared", note="unrelated"))
+        s.add(OvpnConfig(server_id=1, client_id="shared", name="ovpn", config_amnezia=""))
+        for proto in ("wireguard", "openvpn-native"):
+            s.add(NativeVpnConfig(server_id=1, protocol=proto, client_id="shared", name=proto, config=""))
+        s.add(ClientName(server_id=1, protocol="wireguard", client_id="shared", name="cached"))
+        await s.commit()
+
+    async with factory() as s:
+        rows = await stats.top_clients(None, s, limit=10)
+    assert {r.protocol: r.name for r in rows} == {
+        "awg": "panel note", "openvpn": "ovpn", "wireguard": "cached",
+        "openvpn-native": "openvpn-native", "xray": "shared",
+    }
+
+
 async def test_top_clients_uses_name_cache(factory):
     """Клиент без панельного конфига (создан на ноде) получает имя из кэша,
     а не префикс pubkey."""
