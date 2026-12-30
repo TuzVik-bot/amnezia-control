@@ -18,7 +18,7 @@ import { maybeDone,
 import { OpenVpnCloakSettings } from './OpenVpnCloakSettings'
 import { ExpiryCell } from './Expiry'
 import { QuickIssueForm } from './QuickIssueForm'
-import { groupClients, clientGroupNames, clientGroupHeader } from './clientGrouping'
+import { clientGroupNames, clientGroupRows } from './clientGrouping'
 import { ClientGroupHeader, ClientGroupingBar, ClientViewSwitch } from './ClientPeople'
 import { useAddClientDevice } from './useAddClientDevice'
 import { BulkRevokeBar, SelectAllCell, SelectCell } from './BulkActions'
@@ -552,11 +552,11 @@ export function OpenVpnClients({
                   </tr>
                 </thead>
                 <tbody>
-                  {groupClients(state.clients.filter((c) => !focusClient || c.client_id === focusClient), grouped)
-                    .map((c, index, rows) => (
+                  {clientGroupRows(state.clients.filter((c) => !focusClient || c.client_id === focusClient), state.clients, grouped)
+                    .map(({ client: c, heading }) => (
                     <Fragment key={`${protocol}:${c.client_id}`}>
-                          {grouped && (() => { const heading = clientGroupHeader(rows, index, state.clients); return heading &&
-                            <ClientGroupHeader {...heading} columns={6} onAdd={() => openGroup(heading.name)} disabled={addDevice.busy} /> })()}
+                          {heading &&
+                            <ClientGroupHeader {...heading} columns={6} onAdd={() => openGroup(heading.name)} disabled={addDevice.busy} />}
                         <tr>
                       <SelectCell sel={sel} id={c.client_id} />
                       <td className="name-cell">

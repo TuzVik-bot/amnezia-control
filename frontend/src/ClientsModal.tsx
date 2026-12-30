@@ -27,7 +27,7 @@ import { XrayClients } from './XrayClients'
 import { AmneziaQr } from './AmneziaQr'
 import { ExpiryCell } from './Expiry'
 import { QuickIssueForm } from './QuickIssueForm'
-import { groupClients, clientGroupNames, clientGroupHeader } from './clientGrouping'
+import { clientGroupNames, clientGroupRows } from './clientGrouping'
 import { ClientGroupHeader, ClientGroupingBar, ClientViewSwitch } from './ClientPeople'
 import { useAddClientDevice } from './useAddClientDevice'
 import { ClientStatsModal } from './ClientStatsModal'
@@ -918,13 +918,13 @@ export function ClientsModal({
                     </tr>
                   </thead>
                   <tbody>
-                    {groupClients(visibleClients, grouped).map((c, index, rows) => {
+                    {clientGroupRows(visibleClients, state.clients, grouped).map(({ client: c, heading }) => {
                       const busy = busyKey === c.public_key
                       const editing = editKey === c.public_key
                       return (
                         <Fragment key={`${limitProto}:${c.public_key}`}>
-                          {grouped && (() => { const heading = clientGroupHeader(rows, index, state.clients); return heading &&
-                            <ClientGroupHeader {...heading} columns={7} onAdd={() => openGroup(heading.name)} disabled={addDevice.busy} /> })()}
+                          {heading &&
+                            <ClientGroupHeader {...heading} columns={7} onAdd={() => openGroup(heading.name)} disabled={addDevice.busy} />}
                         <tr>
                           <SelectCell sel={sel} id={c.public_key} />
                           <td className="name-cell">
