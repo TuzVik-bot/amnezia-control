@@ -1,10 +1,15 @@
+import asyncio
 import os
 import shutil
 import subprocess
+from contextlib import asynccontextmanager
+from unittest.mock import Mock
 
 import pytest
+from fastapi import HTTPException
 
-from app import deploy
+from app import awg_boot, deploy, nodelock
+from app.models import Server
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
@@ -52,3 +57,88 @@ def test_awg3_unit_keeps_explicit_reload_available_for_config_changes():
     assert "ready()" in deploy._systemd_unit_v3()
     assert "ready()" not in deploy._systemd_unit_v3(legacy=True)
     assert deploy._bringup(deploy.SUBNET_V3).startswith("awg-quick down ")
+
+
+async def _prepare_pass(session_factory, monkeypatch, info):
+    async with session_factory() as session:
+        session.add_all(Server(id=i, name=f"node-{i}", host=f"node-{i}.invalid", last_check_info=info)
+                        for i in range(1, 10))
+        await session.commit()
+
+    async def sleep(seconds):
+        if seconds == awg_boot.CHECK_EVERY:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(awg_boot, "asyncio", Mock(wraps=asyncio, sleep=sleep))
+
+
+async def test_slow_node_does_not_block_the_rest_of_the_pass(session_factory, monkeypatch):
+    await _prepare_pass(session_factory, monkeypatch, '["acontrol-wireguard", "amnezia-awg3"]')
+    stages = {}
+    workers = set()
+    healed = []
+    others_done = asyncio.Event()
+
+    async def native(server, settings):
+        workers.add(asyncio.current_task())
+        stages.setdefault(server.id, []).append("native")
+        if len(stages) == 1:
+            await asyncio.wait_for(others_done.wait(), 2)
+            raise ConnectionResetError
+        await asyncio.sleep(0)
+
+    async def upgrade(server, settings):
+        stages[server.id].append("upgrade")
+        raise TimeoutError
+
+    async def heal(server, settings):
+        stages[server.id].append("heal")
+        healed.append(server.id)
+        if len(healed) == 8:
+            others_done.set()
+
+    monkeypatch.setattr(awg_boot, "native_node", native)
+    monkeypatch.setattr(awg_boot, "upgrade_node", upgrade)
+    monkeypatch.setattr(awg_boot, "heal_node", heal)
+    with pytest.raises(asyncio.CancelledError):
+        await awg_boot.watch_loop(session_factory, None)
+    assert 1 < len(workers) <= 4
+    assert healed[-1] == next(iter(stages))
+    assert stages == {i: ["native", "upgrade", "heal"] for i in range(1, 10)}
+
+
+async def test_cancelling_pass_closes_active_connections_and_releases_node_locks(session_factory, monkeypatch):
+    await _prepare_pass(session_factory, monkeypatch, '["amnezia-awg3"]')
+    started = []
+    closed = []
+    busy = asyncio.Event()
+
+    @asynccontextmanager
+    async def connect(server, settings):
+        started.append(server.id)
+        if len(started) == 4:
+            busy.set()
+        try:
+            await asyncio.Event().wait()
+            yield
+        finally:
+            closed.append(server.id)
+
+    monkeypatch.setattr(awg_boot.cascadejob, "connect", connect)
+    watcher = asyncio.create_task(awg_boot.watch_loop(session_factory, None))
+    try:
+        await asyncio.wait_for(busy.wait(), 2)
+        for sid in started:
+            with pytest.raises(HTTPException) as busy_node:
+                async with nodelock.hold("awg", sid, wait=0.01):
+                    pass
+            assert busy_node.value.status_code == 409
+    finally:
+        watcher.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watcher
+    assert len(set(started)) == len(started) == 4
+    assert sorted(closed) == sorted(started)
+    for sid in started:
+        async with nodelock.hold("awg3", sid, wait=0.1):
+            pass

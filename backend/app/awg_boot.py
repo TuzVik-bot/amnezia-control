@@ -4,6 +4,8 @@ unit, install the interface healer (awg_heal), fix the restart policy of native 
 import asyncio
 import logging
 import shlex
+from asyncio import TaskGroup
+from collections.abc import Iterator
 
 from sqlalchemy import or_, select
 
@@ -14,6 +16,7 @@ from app.models import Server
 log = logging.getLogger("acontrol.awg_boot")
 UNIT_PATH = "/etc/systemd/system/awg3-up.service"
 CHECK_EVERY = 900
+WATCH_WORKERS = 4
 NATIVE = tuple(spec.container for spec in native_deploy.SPECS.values())
 
 
@@ -127,6 +130,27 @@ async def native_node(server: Server, settings) -> None:
                 log.info("restart policy of native protocols updated on node %s", server.id)
 
 
+async def _watch_worker(pending: Iterator[Server], settings) -> None:
+    for server in pending:
+        info = server.last_check_info or ""
+        if any(name in info for name in NATIVE):
+            try:
+                await native_node(server, settings)
+            except Exception as exc:  # noqa: BLE001 - the next pass retries
+                log.info("Native protocols on node %s: %s", server.id, type(exc).__name__)
+        if not any(name in info for name in (deploy.CONTAINER, deploy.CONTAINER_V3)):
+            continue
+        if deploy.CONTAINER_V3 in info:
+            try:
+                await upgrade_node(server, settings)
+            except Exception as exc:  # noqa: BLE001 - retry without affecting VPN or monitoring
+                log.info("AWG 3 boot unit on node %s: %s", server.id, type(exc).__name__)
+        try:
+            await heal_node(server, settings)
+        except Exception as exc:  # noqa: BLE001 - the next pass retries
+            log.info("AWG healer on node %s: %s", server.id, type(exc).__name__)
+
+
 async def watch_loop(session_factory, settings) -> None:
     await asyncio.sleep(30)
     while True:
@@ -138,23 +162,11 @@ async def watch_loop(session_factory, settings) -> None:
                     *(Server.last_check_info.contains(name) for name in NATIVE),
                 ))
                 servers = list(await session.scalars(known))
-            for server in servers:
-                if any(name in (server.last_check_info or "") for name in NATIVE):
-                    try:
-                        await native_node(server, settings)
-                    except Exception as exc:  # noqa: BLE001 - the next pass retries
-                        log.info("Native protocols on node %s: %s", server.id, type(exc).__name__)
-                if not any(name in (server.last_check_info or "") for name in (deploy.CONTAINER, deploy.CONTAINER_V3)):
-                    continue
-                if deploy.CONTAINER_V3 in (server.last_check_info or ""):
-                    try:
-                        await upgrade_node(server, settings)
-                    except Exception as exc:  # noqa: BLE001 - retry without affecting VPN or monitoring
-                        log.info("AWG 3 boot unit on node %s: %s", server.id, type(exc).__name__)
-                try:
-                    await heal_node(server, settings)
-                except Exception as exc:  # noqa: BLE001 - the next pass retries
-                    log.info("AWG healer on node %s: %s", server.id, type(exc).__name__)
+            # Share one iterator so a free worker can take the next node without waiting for a batch.
+            pending = iter(servers)
+            async with TaskGroup() as group:
+                for _ in range(min(WATCH_WORKERS, len(servers))):
+                    group.create_task(_watch_worker(pending, settings))
         except Exception:  # noqa: BLE001
             log.exception("AWG boot maintenance failed")
         await asyncio.sleep(CHECK_EVERY)
