@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
-from sqlalchemy import Integer, and_, cast, extract, func, literal_column, select
+from sqlalchemy import Integer, and_, cast, extract, func, literal_column, select, tuple_
 
 from app import protolabel, stats_calc
 from app.config import get_settings
@@ -53,6 +53,52 @@ def _server_filter(reader: ApiKey | None, requested: list[int] | None) -> list[i
     return requested or allowed
 
 
+async def _top_client_names(
+    session: SessionDep, ranked: list[ClientTrafficSample], *, include_notes: bool,
+) -> dict[tuple[int, str, str], str]:
+    # Match complete identities: independent IN lists can fetch unrelated clients.
+    keys = [(s.server_id, s.protocol, s.client_id) for s in ranked]
+    cached = select(ClientName.server_id, ClientName.protocol, ClientName.client_id, ClientName.name).where(
+        tuple_(ClientName.server_id, ClientName.protocol, ClientName.client_id).in_(keys)
+    )
+    names = {(sid, proto, cid): name for sid, proto, cid, name in await session.execute(cached) if name}
+    missing = [key for key in keys if key not in names]
+
+    awg = [(sid, cid) for sid, proto, cid in missing if proto == "awg"]
+    if awg:
+        configs = select(AwgConfig.server_id, AwgConfig.public_key, AwgConfig.name).where(
+            AwgConfig.protocol == "awg", tuple_(AwgConfig.server_id, AwgConfig.public_key).in_(awg),
+        )
+        for sid, cid, name in await session.execute(configs):
+            if name:
+                names[sid, "awg", cid] = name
+        # Free-text notes may contain personal contacts. Only the panel can use them.
+        note_keys = [(sid, cid) for sid, cid in awg if (sid, "awg", cid) not in names]
+        if include_notes and note_keys:
+            notes = select(AwgNote.server_id, AwgNote.public_key, AwgNote.note).where(
+                AwgNote.protocol == "awg", tuple_(AwgNote.server_id, AwgNote.public_key).in_(note_keys),
+            )
+            for sid, cid, note in await session.execute(notes):
+                names[sid, "awg", cid] = note
+
+    ovpn = [(sid, cid) for sid, proto, cid in missing if proto == "openvpn"]
+    if ovpn:
+        profiles = select(OvpnConfig.server_id, OvpnConfig.client_id, OvpnConfig.name).where(
+            tuple_(OvpnConfig.server_id, OvpnConfig.client_id).in_(ovpn)
+        )
+        for sid, cid, name in await session.execute(profiles):
+            names[sid, "openvpn", cid] = name
+
+    native = [key for key in missing if key[1] in ("wireguard", "openvpn-native")]
+    if native:
+        profiles_native = select(
+            NativeVpnConfig.server_id, NativeVpnConfig.protocol, NativeVpnConfig.client_id, NativeVpnConfig.name,
+        ).where(tuple_(NativeVpnConfig.server_id, NativeVpnConfig.protocol, NativeVpnConfig.client_id).in_(native))
+        for sid, proto, cid, name in await session.execute(profiles_native):
+            names[sid, proto, cid] = name
+    return names
+
+
 @router.get("/top-clients", response_model=list[TopClientOut])
 async def top_clients(
     reader: StatsReader,
@@ -84,64 +130,13 @@ async def top_clients(
     if not ranked:
         return []
 
-    servers = {s.id: s for s in await session.scalars(select(Server))}
-    awg_names = {
-        (sid, pk): n
-        for sid, pk, n in (
-            await session.execute(
-                select(AwgConfig.server_id, AwgConfig.public_key, AwgConfig.name)
-            )
-        ).all()
-    }
-    awg_notes = {
-        (sid, pk): note
-        for sid, pk, note in (
-            await session.execute(
-                select(AwgNote.server_id, AwgNote.public_key, AwgNote.note)
-            )
-        ).all()
-    }
-    ovpn_names = {
-        (sid, cid): n
-        for sid, cid, n in (
-            await session.execute(
-                select(OvpnConfig.server_id, OvpnConfig.client_id, OvpnConfig.name)
-            )
-        ).all()
-    }
-    # кэш имён с ноды (clientsTable) — покрывает клиентов, созданных не через панель
-    cached_names = {
-        (sid, proto, cid): n
-        for sid, proto, cid, n in (
-            await session.execute(
-                select(
-                    ClientName.server_id, ClientName.protocol,
-                    ClientName.client_id, ClientName.name,
-                )
-            )
-        ).all()
-    }
-    native_names = {(sid, proto, cid): name for sid, proto, cid, name in (
-        await session.execute(select(NativeVpnConfig.server_id, NativeVpnConfig.protocol,
-                                     NativeVpnConfig.client_id, NativeVpnConfig.name))).all()}
-
-    def resolve_name(s: ClientTrafficSample) -> str:
-        key = (s.server_id, s.client_id)
-        cached = cached_names.get((s.server_id, s.protocol, s.client_id))
-        if cached:
-            return cached
-        if s.protocol == "awg":
-            # A note is free text (often a person's contacts): only for the panel UI.
-            note = awg_notes.get(key) if reader is None else None
-            return awg_names.get(key) or note or s.client_id[:12]
-        if s.protocol == "openvpn":
-            return ovpn_names.get(key) or s.client_id[:12]
-        if s.protocol in ("wireguard", "openvpn-native"):
-            return native_names.get((s.server_id, s.protocol, s.client_id)) or s.client_id[:12]
-        return s.client_id[:12]
+    server_ids = {s.server_id for s in ranked}
+    servers = {s.id: s for s in await session.scalars(select(Server).where(Server.id.in_(server_ids)))}
+    names = await _top_client_names(session, ranked, include_notes=reader is None)
 
     def to_result(s: ClientTrafficSample) -> TopClientOut:
-        client_id, name = s.client_id, resolve_name(s)
+        client_id = s.client_id
+        name = names.get((s.server_id, s.protocol, client_id)) or client_id[:12]
         if reader is not None:
             # Some protocol IDs double as authentication credentials.
             message = json.dumps([s.server_id, s.protocol, client_id]).encode()
