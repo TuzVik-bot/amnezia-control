@@ -46,6 +46,14 @@ async function fixture(protocol = 'awg', width = 1100, options = {}) {
     if (url === '/api/share') return fulfill({ url: 'https://share.example.test/one-time', ttl_days: 1 })
     if (url.endsWith('/torrent')) return fulfill({ clients: [] })
     if (url.endsWith('/version')) return fulfill({ deployed: true, current_version: 'test', update_available: false })
+    if (url === '/api/servers/1/awg3/note' && request.method() === 'POST') {
+      if (control.noteWait) await control.noteWait
+      if (control.abortNote) return route.abort('connectionreset')
+      const client = list('awg3').find((c) => c.public_key === body.public_key)
+      assert.ok(client)
+      client.note = body.note
+      return fulfill(null, 204)
+    }
     if (url.endsWith('/client-metadata/bulk')) {
       if (control.delayBulk) await new Promise((resolve) => setTimeout(resolve, control.delayBulk))
       if (control.failBulk) return fulfill({ detail: 'Synthetic grouping failure' }, 500)
@@ -309,6 +317,73 @@ try {
     return form
   }
   if (!process.env.CLIENT_PEOPLE_VISUAL_ONLY) {
+  {
+    const { page, calls, control } = await fixture('awg3', 1100, { clients: [
+      { ...seeded('a', 'one'), note: 'Original' }, seeded('b', 'two'),
+    ] })
+    const first = rowFor(page, 'one')
+    const second = rowFor(page, 'two')
+    const editor = page.locator('.note-input')
+    const saves = () => calls.filter((c) => c.url.endsWith('/note')).map((c) => c.body)
+    await first.locator('.note-line').click()
+    assert.equal(await editor.inputValue(), 'Original')
+    await editor.fill('discard')
+    await editor.press('Escape')
+    await first.getByText('Original').waitFor()
+    await first.locator('.note-edit').click()
+    await editor.press('Enter')
+    await editor.waitFor({ state: 'detached' })
+    assert.deepEqual(saves(), [], 'Escape and unchanged notes do not save')
+
+    await first.locator('.note-edit').click()
+    await editor.fill('  draft')
+    // Trigger an unrelated parent render without moving focus out of the editor.
+    await second.getByRole('checkbox').evaluate((box) => box.click())
+    assert.equal(await second.getByRole('checkbox').isChecked(), true)
+    assert.equal(await editor.inputValue(), '  draft')
+    await editor.pressSequentially(' 1  ')
+    await editor.press('Enter')
+    await first.getByText('draft 1', { exact: true }).waitFor()
+    assert.deepEqual(saves(), [{ public_key: 'public-a', note: 'draft 1' }])
+
+    control.abortNote = true
+    await second.locator('.note-edit').click()
+    assert.equal(await editor.inputValue(), '')
+    await editor.fill('retry me')
+    await editor.press('Tab')
+    await second.locator('.note-input').waitFor()
+    assert.equal(await editor.inputValue(), 'retry me', 'failed blur save restores the draft')
+    control.abortNote = false
+    await editor.press('Enter')
+    await second.getByText('retry me', { exact: true }).waitFor()
+    assert.deepEqual(saves().slice(1), Array(2).fill({ public_key: 'public-b', note: 'retry me' }))
+
+    let release
+    control.noteWait = new Promise((resolve) => { release = resolve })
+    control.abortNote = true
+    await first.locator('.note-edit').click()
+    await editor.fill('late failure')
+    await second.locator('.note-edit').click()
+    await second.locator('.note-input').fill('other draft')
+    const failed = page.waitForEvent('requestfailed', (request) => request.url().endsWith('/note'))
+    release()
+    await failed
+    await page.locator('.modal-clients .form-error').waitFor()
+    assert.equal(await second.locator('.note-input').inputValue(), 'other draft')
+    assert.deepEqual(saves().slice(3), [{ public_key: 'public-a', note: 'late failure' }])
+
+    control.abortNote = false
+    control.noteWait = new Promise((resolve) => { release = resolve })
+    await first.locator('.note-edit').click()
+    await first.locator('.note-input').fill('keep across refresh')
+    release()
+    await second.getByText('other draft', { exact: true }).waitFor()
+    assert.equal(await first.locator('.note-input').inputValue(), 'keep across refresh')
+    await editor.press('Escape')
+    assert.deepEqual(saves().slice(4), [{ public_key: 'public-b', note: 'other draft' }])
+    await page.close()
+    console.log('PASS client notes: cancel, unchanged, rerender, Enter, blur, retry and late failure')
+  }
   for (const protocol of Object.keys(labels)) {
     const source = [seeded('solo', 'solo-one', '', 'Original device'), seeded('other', 'other-one', '', 'Existing device'), seeded('person', 'person-phone', 'Person', 'Phone')]
     const { page, calls, clients, control } = await fixture(protocol, 1100, { clients: source })
