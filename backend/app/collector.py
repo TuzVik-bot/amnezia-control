@@ -6,7 +6,7 @@ import math
 import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import (
@@ -860,7 +860,7 @@ async def _store_client_samples(session_factory, samples) -> None:
     for s in samples:
         for c in s.get("clients", []):
             rows.append(
-                ClientTrafficSample(
+                dict(
                     server_id=s["server_id"],
                     protocol=c["protocol"],
                     client_id=c["client_id"],
@@ -871,7 +871,7 @@ async def _store_client_samples(session_factory, samples) -> None:
             )
     if rows:
         async with session_factory() as session:
-            session.add_all(rows)
+            await session.execute(insert(ClientTrafficSample), rows)
             await session.commit()
 
 
