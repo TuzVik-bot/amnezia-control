@@ -22,11 +22,26 @@ export function clientGroupNames(clients: readonly ClientMetadata[]): string[] {
     .sort((a, b) => a.localeCompare(b, 'ru'))
 }
 
-// The displayed count uses the same filter as selection; total uses the full list.
-export function clientGroupHeader<T extends ClientMetadata>(rows: readonly T[], index: number, all: readonly T[]) {
-  const name = rows[index]?.group_name ?? ''
-  if (index > 0 && (rows[index - 1]?.group_name ?? '') === name) return null
-  if (!name && !all.some((client) => client.group_name)) return null
-  return { name, visible: rows.filter((client) => (client.group_name ?? '') === name).length,
-    total: all.filter((client) => (client.group_name ?? '') === name).length }
+function countByGroup(clients: readonly ClientMetadata[]) {
+  const counts = new Map<string, number>()
+  for (const client of clients) {
+    // Sorting trims names, but header boundaries and counts use the raw value.
+    const name = client.group_name ?? ''
+    counts.set(name, (counts.get(name) ?? 0) + 1)
+  }
+  return counts
+}
+
+export function clientGroupRows<T extends ClientMetadata>(visible: readonly T[], all: readonly T[], grouped: boolean) {
+  if (!grouped || !all.some((client) => client.group_name)) {
+    return visible.map((client) => ({ client, heading: null }))
+  }
+  const totals = countByGroup(all)
+  const counts = countByGroup(visible)
+  return groupClients(visible, true).map((client, index, rows) => {
+    const name = client.group_name ?? ''
+    const continued = index > 0 && (rows[index - 1].group_name ?? '') === name
+    const heading = continued ? null : { name, visible: counts.get(name) ?? 0, total: totals.get(name) ?? 0 }
+    return { client, heading }
+  })
 }
