@@ -5,6 +5,7 @@ import logging
 import math
 import time
 from datetime import datetime, timedelta, timezone
+from itertools import batched
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -946,14 +947,18 @@ async def _store_node_metrics(
     now = datetime.now(timezone.utc)
     disk_alerts: list[tuple[int, bool, int]] = []  # (server_id, over_threshold, pct)
     th = settings.disk_alert_percent
+    resources = [(s["server_id"], s["resources"]) for s in samples if s.get("resources") is not None]
+    if not resources:
+        return
     async with session_factory() as session:
-        for s in samples:
-            res = s.get("resources")
-            if res is None:
-                continue
-            sid = s["server_id"]
+        # Читаем до изменений, чтобы запрос очередной ноды не сбрасывал в БД предыдущую.
+        metrics: dict[int, NodeMetric] = {}
+        for ids in batched({sid for sid, _ in resources}, 500):
+            rows = await session.scalars(select(NodeMetric).where(NodeMetric.server_id.in_(ids)))
+            metrics.update((row.server_id, row) for row in rows)
+        for sid, res in resources:
             pct = round(res.disk_used / res.disk_total * 100) if res.disk_total else 0
-            row = await session.get(NodeMetric, sid)
+            row = metrics.get(sid)
             prev_alerted = row.disk_alerted if row else False
             enabled = enabled_server_ids is None or sid in enabled_server_ids
             new_alerted = prev_alerted if enabled else False
@@ -965,6 +970,7 @@ async def _store_node_metrics(
                 disk_alerts.append((sid, False, pct))
             if row is None:
                 row = NodeMetric(server_id=sid)
+                metrics[sid] = row
                 session.add(row)
             row.cpu_pct = cpu_percent(row, res, now, settings.stats_interval)
             row.cpu_busy = res.cpu_busy
